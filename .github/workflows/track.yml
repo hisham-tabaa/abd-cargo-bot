@@ -1,0 +1,51 @@
+name: track
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      check:
+        description: Run the workbook without Telegram
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: track
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: Asia/Beirut
+      DATA_KEY: ${{ secrets.DATA_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash state.sh open
+      - id: poll
+        run: python3 bot.py poll
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          START_CODE: ${{ secrets.START_CODE }}
+      - if: steps.poll.outputs.work == 'true' || inputs.check
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -q -r requirements.txt
+      - if: inputs.check
+        run: .venv/bin/python bot.py check
+        env:
+          TRAQO_KEY: ${{ secrets.TRAQO_KEY }}
+      - if: steps.poll.outputs.work == 'true'
+        run: .venv/bin/python bot.py work
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TRAQO_KEY: ${{ secrets.TRAQO_KEY }}
+      - if: always()
+        run: |
+          bash state.sh close
+          git add state.enc
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qm "Update encrypted state"
+          git push -q

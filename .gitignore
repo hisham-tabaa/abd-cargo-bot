@@ -1,0 +1,8 @@
+.venv/
+.gocomet/
+__pycache__/
+data/
+/*.xlsx
+*.log
+.env
+.state.sum
