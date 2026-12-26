@@ -9,13 +9,18 @@ The repository is public: logs must never contain container numbers, dates or me
 Only chats that opened the bot with the START_CODE link get an answer.
 """
 import contextlib, io, json, os, re, sys, urllib.error, urllib.request, uuid
+from datetime import datetime
 from pathlib import Path
+from time import time
 
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "data"
-STATE, BOOK = DATA / "state.json", DATA / "shipments.xlsx"  # BOOK is only used by check
+STATE, CACHE, BOOK = DATA / "state.json", DATA / "cache.json", DATA / "shipments.xlsx"  # BOOK is only used by check
 TOKEN, CODE = os.environ.get("TELEGRAM_TOKEN", ""), os.environ.get("START_CODE", "")
+RETRY = [10, 20, 40, 60, 120, 240]  # minutes between searches for missing dates, then every 6 hours
+GIVE_UP = 21 * 86400
 HELP = ("ابعتلي ملف الشحنات (إكسل)، وبرجعلك ياه مكمل: تاريخ المغادرة والوصول والحالة.\n\n"
+        "• الشحنة اللي ما بلاقيها بضل دوّر عليها لحالي، وببعتلك الملف محدّث أول ما لاقي تاريخها.\n"
         "• كل ما يكون عندك ملف جديد ابعته هون، وفيك تبعت أكتر من ملف.\n"
         "• خلّي ترتيب الأعمدة ثابت: رقم الرحلة، خط الملاحة، البوليصة، رقم الحاوية، الوجهة.\n"
         "• لتحديث آخر ملف بعتّه: /now\n"
@@ -24,7 +29,7 @@ HELP = ("ابعتلي ملف الشحنات (إكسل)، وبرجعلك ياه �
 
 
 def load():
-    base = {"chats": [], "offset": 0, "jobs": []}
+    base = {"chats": [], "offset": 0, "jobs": [], "files": []}
     return {**base, **json.loads(STATE.read_text(encoding="utf-8"))} if STATE.exists() else base
 
 
@@ -61,8 +66,12 @@ def say(chat, text):
         print(e)
 
 
-def book(chat):
-    return DATA / f"book_{chat}.xlsx"
+def book(key):
+    return DATA / f"book_{key}.xlsx"
+
+
+def latest(state, chat):
+    return next((f for f in reversed(state["files"]) if f["chat"] == chat), None)
 
 
 def handle(state, msg):
@@ -86,7 +95,7 @@ def handle(state, msg):
         state["jobs"].append({"type": "one", "chat": chat, "container": m[1].upper(), "line": (m[2] or "").upper()})
         return say(chat, f"عم دوّر على {m[1].upper()}.")
     if text == "/now":
-        if not book(chat).exists():
+        if not latest(state, chat):
             return say(chat, "ما عندي ملف منك لسا. ابعتلي ملف الإكسل أول.")
         state["jobs"].append({"type": "now", "chat": chat})
         return say(chat, "عم حدّث الشحنات.")
@@ -100,6 +109,10 @@ def poll():
             state["offset"] = u["update_id"] + 1
             if "message" in u:
                 handle(state, u["message"])
+        queued = {j.get("id") for j in state["jobs"]}
+        for f in state["files"]:
+            if f["next"] and f["next"] <= time() and f["id"] not in queued:
+                state["jobs"].append({"type": "retry", "chat": f["chat"], "id": f["id"]})
         save(state)
     print("jobs:", [j["type"] for j in state["jobs"]])
     if os.environ.get("GITHUB_OUTPUT"):
@@ -112,25 +125,48 @@ def rows(path):
     if not path.exists():
         return []
     ws = load_workbook(path).worksheets[0]
-    return [r for r in ws.iter_rows(min_row=2, max_col=9, values_only=True) if r[3]]
+    return [r for r in ws.iter_rows(min_row=2, max_col=11, values_only=True) if r[3]]
 
 
 def fmt(d):
     return f"{d:%d/%m/%Y}" if hasattr(d, "strftime") else str(d or "غير معروف")
 
 
-def refresh(path):
-    """Run the workbook; return the finished file and a short text summary."""
+def load_cache():
+    raw = json.loads(CACHE.read_text(encoding="utf-8")) if CACHE.exists() else {}
+    return {k: [datetime.fromisoformat(x) if i in (5, 6, 10) and x else x for i, x in enumerate(v)] for k, v in raw.items()}
+
+
+def save_cache(cache):
+    def plain(x):
+        return x.isoformat() if hasattr(x, "isoformat") else x
+    CACHE.write_text(json.dumps({k: [plain(x) for x in v] for k, v in cache.items()}, ensure_ascii=False), encoding="utf-8")
+
+
+def searchable(r):
+    """A row without a date that may still get one (a wrong number or unknown line never will)."""
+    return not r[6] and "مو صحيح" not in str(r[8]) and "غير معروف" not in str(r[8])
+
+
+def refresh(path, only_missing=False):
+    """Run the workbook. Returns the finished file, its rows, a summary and the newly found rows."""
     import track
-    done = path.with_name(path.stem + " - مكمل.xlsx")
-    before = {str(r[3]).strip(): r for r in rows(done)}
+    cache = load_cache()
+    before = {**cache, **{track.clean(r[3]): r for r in rows(path.with_name(path.stem + " - مكمل.xlsx"))}}
     with contextlib.redirect_stdout(io.StringIO()):
-        out = track.run_file(path)
+        out = track.run_file(path, cache, only_missing)
     table = rows(out)
-    lines = [f"جاهز: {sum(1 for r in table if r[6])} من {len(table)} شحنة إلها تاريخ وصول."]
     for r in table:
-        old = before.get(str(r[3]).strip())
+        if r[6] and hasattr(r[6], "isoformat") and (not r[5] or hasattr(r[5], "isoformat")):
+            cache[track.clean(r[3])] = list(r)
+    save_cache(cache)
+    lines = [f"جاهز: {sum(1 for r in table if r[6])} من {len(table)} شحنة إلها تاريخ وصول."]
+    new = []
+    for r in table:
+        old = before.get(track.clean(r[3]))
         line = f"{'✅' if r[6] else '❌'} {r[0]} ({r[1]}) – {str(r[4] or '').strip()}\nالوصول: {fmt(r[6])}"
+        if r[6] and not (old and old[6]):
+            new.append(line)
         if old and old[6] and r[6] and old[6] != r[6]:
             line += f"\n⚠️ تغيّر، كان {fmt(old[6])}"
         if "تنبيه" in str(r[8]):
@@ -142,15 +178,16 @@ def refresh(path):
         elif not r[6]:
             line += f"\nالسبب: {r[8]}"
         lines.append(line)
-    if any("لسا" in str(r[8]) and not r[6] for r in table):
-        lines.append("⏳ في شحنات لسا عم تنفحص. ابعت /now بعد نص ساعة تقريباً.")
-    return out, "\n\n".join(lines) + "\n\nتواريخ الوصول تقديرات من شركات الشحن وممكن تتغير."
+    missing = sum(map(searchable, table))
+    if missing:
+        lines.append(f"🔄 رح ضل دوّر على {missing} شحنة لحالي، وببعتلك الملف محدّث أول ما لاقي شي.")
+    lines.append("تواريخ الوصول تقديرات من شركات الشحن وممكن تتغير.")
+    return out, table, "\n\n".join(lines), new
 
 
 def check():
     """Per-carrier result only; the reason is printed when there is no date."""
-    out, _ = refresh(BOOK)
-    for r in rows(out):
+    for r in refresh(BOOK)[1]:
         fresh = r[6] and "آخر تاريخ معروف" not in str(r[8])
         print(r[1], "OK" if fresh else "FAILED: " + re.sub(r"[A-Z]{4}\d+|\d{2}/\d{2}/\d{4}", "*", str(r[8])))
 
@@ -171,6 +208,36 @@ def accept(inbox, target):
     return good
 
 
+def answer(state, f, retry=False):
+    """Process one uploaded file, reply, and plan the next search if dates are still missing."""
+    out, table, summary, new = refresh(book(f["id"]), only_missing=retry)
+    missing = sum(map(searchable, table))
+    if retry and new:
+        left = f"باقي {missing} شحنة، وعم كمّل دوّر." if missing else "هيك كملت كل الشحنات. 🎉"
+        summary = f"لقيت تواريخ جديدة بملف {f['name']}:\n\n" + "\n\n".join(new) + "\n\n" + left
+    if not retry or new:
+        say(f["chat"], summary)
+        try:
+            api("sendDocument", {"chat_id": f["chat"]}, (f"{f['name']} - مكمل.xlsx".replace('"', ""), out.read_bytes()))
+        except RuntimeError as e:
+            print(e)
+    f["tries"] = f["tries"] + 1 if retry else 0
+    f["next"] = time() + 60 * (RETRY[f["tries"]] if f["tries"] < len(RETRY) else 360) if missing else 0
+    if f["next"] and time() - f["since"] > GIVE_UP:
+        f["next"] = 0
+        say(f["chat"], f"ملف {f['name']}: صرلي 3 أسابيع عم دوّر، ولسا في {missing} شحنة بدون تاريخ. وقفت البحث. لتعيده ابعت الملف من جديد.")
+
+
+def tidy(state):
+    """Forget files that are finished, except the last one of each chat (used by /now)."""
+    keep = [f for f in state["files"] if f["next"] or f is latest(state, f["chat"])]
+    for f in state["files"]:
+        if f not in keep:
+            for p in DATA.glob(f"book_{f['id']}*.xlsx"):
+                p.unlink()
+    state["files"] = keep
+
+
 def work():
     import track
     state = load()
@@ -182,19 +249,19 @@ def work():
                 r = track.track(job["line"], job["container"])
             say(chat, f"{job['container']}\nالمغادرة: {fmt(r['dep'])}\nالوصول: {fmt(r['arr'])}\n"
                       f"الحالة: {r['status']}\n{r['note']}\nالمصدر: {r['source'] or '-'}")
-        elif job["type"] == "file" and not accept(DATA / f"inbox_{job['id']}.xlsx", book(chat)):
-            say(chat, "ما لقيت أرقام حاويات بالعمود D. خلّي ترتيب الأعمدة: رقم الرحلة، خط الملاحة، البوليصة، رقم الحاوية، الوجهة.")
+        elif job["type"] == "file":
+            if accept(DATA / f"inbox_{job['id']}.xlsx", book(job["id"])):
+                state["files"] = [f for f in state["files"] if f["id"] != job["id"]]
+                state["files"].append({"id": job["id"], "chat": chat, "name": job["name"], "since": time(), "tries": 0, "next": 0})
+                answer(state, state["files"][-1])
+            else:
+                say(chat, "ما لقيت أرقام حاويات بالعمود D. خلّي ترتيب الأعمدة: رقم الرحلة، خط الملاحة، البوليصة، رقم الحاوية، الوجهة.")
         else:
-            if job["type"] == "file":
-                state.setdefault("names", {})[str(chat)] = job["name"]
-            out, summary = refresh(book(chat))
-            say(chat, summary)
-            name = state.get("names", {}).get(str(chat), "shipments")
-            try:
-                api("sendDocument", {"chat_id": chat}, (f"{name} - مكمل.xlsx".replace('"', ""), out.read_bytes()))
-            except RuntimeError as e:
-                print(e)
+            f = latest(state, chat) if job["type"] == "now" else next((f for f in state["files"] if f["id"] == job["id"]), None)
+            if f:
+                answer(state, f, retry=job["type"] == "retry")
         state["jobs"].pop(0)
+        tidy(state)
         save(state)  # after each job, so a later failure never repeats an answer
 
 

@@ -23,6 +23,8 @@ MANUAL = {
     "ESL": "https://www.emiratesline.com/track/",
 }
 TRAQO = {"CMA": "CMDU", "ESL": "ESPU"}
+ALIAS = {"CMACGM": "CMA", "CMDU": "CMA", "EVERGREEN": "EMC", "EGLV": "EMC", "WANHAI": "WHL", "WHLC": "WHL",
+         "EMIRATES": "ESL", "ESPU": "ESL", "COSU": "COSCO", "COSCOSHIPPING": "COSCO", "PCIU": "PIL", "ONEY": "ONE"}
 PREFIX = {"ECMU": "CMA", "CMAU": "CMA", "ESDU": "ESL", "ESPU": "ESL", "WHSU": "WHL", "WHLU": "WHL",
           "EMCU": "EMC", "EISU": "EMC", "EGHU": "EMC", "ONEU": "ONE", "PCIU": "PIL", "CSNU": "COSCO", "COSU": "COSCO"}
 PORTS = {"بيروت": ("BEIRUT",), "عقبة": ("AQABA", "JOAQJ"), "العقبة": ("AQABA", "JOAQJ"),
@@ -202,6 +204,8 @@ def gocomet(container):
     store, session = folder / "gocomet_ids.json", folder / "gocomet_session.json"
     ids = json.loads(store.read_text()) if store.exists() else {}
     if container not in ids:
+        if "gocomet" in LIMIT:
+            raise NotFound("خلص الحد المجاني بـ GoComet")
         made = []
 
         def grab(resp):
@@ -222,6 +226,7 @@ def gocomet(container):
                 page.wait_for_timeout(6000)
                 button = page.locator('button:has-text("Get ETA")')
                 if not button.count():
+                    LIMIT.add("gocomet")
                     raise NotFound("خلص الحد المجاني بـ GoComet")
                 button.first.click(timeout=8000)
                 for _ in range(20):
@@ -255,8 +260,13 @@ def gocomet(container):
             "source": "gocomet.com", "ok": False}
 
 
+LIMIT = set()  # services whose free limit was reached during this run: do not ask them again
+
+
 def traqo(container, line):
     """CMA and ESL through Traqo's official API (free plan: 4 new shipments a month, re-checks free)."""
+    if "traqo" in LIMIT:
+        raise NotFound("خلص الحد المجاني الشهري بـ Traqo")
     url = f"https://traqocontainer.com/api/v1/container/{container}?sealine={TRAQO[line]}"
     req = urllib.request.Request(url, headers={"Authorization": "Bearer " + re.sub(r"^(Bearer|TRAQO_KEY)[\s=:]+|[\s\"']", "", os.environ["TRAQO_KEY"].strip(), flags=re.I), "User-Agent": "shipment-tracker"})
     try:
@@ -264,6 +274,8 @@ def traqo(container, line):
             d = json.load(f).get("data") or {}
     except urllib.error.HTTPError as e:
         print("Traqo", e.code, e.read()[:300].decode("utf-8", "replace"), file=sys.stderr)
+        if e.code == 402:
+            LIMIT.add("traqo")
         raise NotFound({401: "مفتاح Traqo غلط", 402: "خلص الحد المجاني الشهري بـ Traqo", 403: "لازم تفعيل Developer mode بـ Traqo",
                         404: "Traqo ما لقى الحاوية"}.get(e.code, f"Traqo رجّع خطأ {e.code}")) from None
     value = d.get("ata") or d.get("eta")
@@ -297,7 +309,7 @@ def lookup(fn, number, is_bl):
 
 def track(line, container, bl="", dest=""):
     """Returns dep, arr, status, note, source, ok."""
-    line = line or PREFIX.get(container[:4], "")
+    line = ALIAS.get(line.replace("-", ""), line) or PREFIX.get(container[:4], "")
     bl = re.sub(r"[^A-Z0-9]", "", bl)
     if not re.fullmatch(r"[A-Z]{4}\d{7}", container):
         return {"dep": None, "arr": None, "status": "لم يتم الجلب", "note": "رقم الحاوية مو صحيح (4 أحرف و7 أرقام)", "source": "", "ok": False}
@@ -358,10 +370,11 @@ def previous(path):
     return {clean(v[3]): v for v in ws.iter_rows(min_row=2, max_col=11, values_only=True) if v[3] and v[6]}
 
 
-def run_file(path):
+def run_file(path, known=None, only_missing=False):
+    """known: earlier rows by container. only_missing: look up just the rows without a date."""
     from copy import copy
     out = path.with_name(path.stem + " - مكمل.xlsx")
-    old = previous(out)
+    old = {**(known or {}), **previous(out)}
     wb = load_workbook(path)
     ws = wb["Tracking"] if "Tracking" in wb.sheetnames else wb.active
     rows = [r for r in range(2, ws.max_row + 1) if clean(ws.cell(r, 4).value)]
@@ -370,8 +383,10 @@ def run_file(path):
         keys = [(clean(ws.cell(r, 2).value), clean(ws.cell(r, 4).value), clean(ws.cell(r, 3).value),
                  str(ws.cell(r, 5).value or "")) for r in rows]
         once = list(dict.fromkeys(keys))  # several shipments can share a container: look it up once
+        if only_missing:
+            once = [k for k in once if k[1] not in old]
         found = dict(zip(once, pool.map(lambda k: track(*k), once)))
-        results = [found[k] for k in keys]
+        results = [found.get(k) for k in keys]  # None: keep the earlier row as it is
     for col, title, width in ((9, "التحقق والملاحظات", 70), (10, "المصدر", 30), (11, "وقت الفحص", 22)):
         ws.cell(1, col, title)._style = copy(ws.cell(1, 8)._style)
         ws.column_dimensions[ws.cell(1, col).column_letter].width = width
@@ -380,7 +395,11 @@ def run_file(path):
     for r, res in zip(rows, results):
         checked, typed = now, ws.cell(r, 7).value
         last = old.get(clean(ws.cell(r, 4).value))
-        if not res["arr"] and typed:
+        if res is None:
+            checked = last[10] or now
+            res = {"dep": last[5], "arr": last[6], "status": last[7], "note": last[8] or "", "source": last[9],
+                   "ok": "مطابق" in str(last[8]) and "تنبيه" not in str(last[8])}
+        elif not res["arr"] and typed:
             res = {**res, "arr": typed, "dep": ws.cell(r, 6).value, "status": ws.cell(r, 8).value or "مدخل يدوياً",
                    "note": "تاريخ مدخل يدوياً بالملف الأصلي | " + res["note"]}
         elif not res["arr"] and last:
