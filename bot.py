@@ -9,22 +9,22 @@ The repository is public: logs must never contain container numbers, dates or me
 Only chats that opened the bot with the START_CODE link get an answer.
 """
 import contextlib, io, json, os, re, sys, urllib.error, urllib.request, uuid
-from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "data"
-STATE, BOOK, INBOX = DATA / "state.json", DATA / "shipments.xlsx", DATA / "inbox.xlsx"
+STATE, BOOK = DATA / "state.json", DATA / "shipments.xlsx"  # BOOK is only used by check
 TOKEN, CODE = os.environ.get("TELEGRAM_TOKEN", ""), os.environ.get("START_CODE", "")
-DAILY_HOUR = 8
-HELP = ("ابعتلي ملف الإكسل، وبرجعلك ياه مكمل. وكل يوم الصبح ببعتلك نسخة محدّثة.\n\n"
-        "• حاوية وحدة: اكتب رقمها مع الخط، متل: COSU1234567 COSCO\n"
-        "• تحديث هلق: /now\n\n"
-        "الرد مو فوري: بفحص الرسائل كل ربع ساعة تقريباً، والبحث بياخد كم دقيقة.")
+HELP = ("ابعتلي ملف الشحنات (إكسل)، وبرجعلك ياه مكمل: تاريخ المغادرة والوصول والحالة.\n\n"
+        "• كل ما يكون عندك ملف جديد ابعته هون، وفيك تبعت أكتر من ملف.\n"
+        "• خلّي ترتيب الأعمدة ثابت: رقم الرحلة، خط الملاحة، البوليصة، رقم الحاوية، الوجهة.\n"
+        "• لتحديث آخر ملف بعتّه: /now\n"
+        "• حاوية وحدة: اكتب رقمها مع الخط، متل: COSU1234567 COSCO\n\n"
+        "الرد مو فوري، ممكن ياخد ربع ساعة أو أكتر.")
 
 
 def load():
-    base = {"chats": [], "offset": 0, "daily": "", "jobs": []}
+    base = {"chats": [], "offset": 0, "jobs": []}
     return {**base, **json.loads(STATE.read_text(encoding="utf-8"))} if STATE.exists() else base
 
 
@@ -57,6 +57,10 @@ def say(chat, text):
         print(e)
 
 
+def book(chat):
+    return DATA / f"book_{chat}.xlsx"
+
+
 def handle(state, msg):
     chat, text = msg["chat"]["id"], (msg.get("text") or "").strip()
     if text.startswith("/start"):
@@ -70,14 +74,16 @@ def handle(state, msg):
             return say(chat, "بدي ملف إكسل بصيغة xlsx وأصغر من 5 ميغا.")
         path = api("getFile", {"file_id": doc["file_id"]})["file_path"]
         with urllib.request.urlopen(f"https://api.telegram.org/file/bot{TOKEN}/{path}", timeout=60) as f:
-            INBOX.write_bytes(f.read())
-        state["jobs"] = [j for j in state["jobs"] if j["type"] != "file"] + [{"type": "file", "chat": chat}]
+            (DATA / f"inbox_{doc['file_unique_id']}.xlsx").write_bytes(f.read())
+        state["jobs"].append({"type": "file", "chat": chat, "id": doc["file_unique_id"], "name": Path(doc["file_name"]).stem})
         return say(chat, "وصل الملف، عم اشتغل عليه. بياخد كم دقيقة.")
     m = re.fullmatch(r"([A-Za-z]{4}\d{7})(?:\s+([A-Za-z]+))?", text)
     if m:
         state["jobs"].append({"type": "one", "chat": chat, "container": m[1].upper(), "line": (m[2] or "").upper()})
         return say(chat, f"عم دوّر على {m[1].upper()}.")
     if text == "/now":
+        if not book(chat).exists():
+            return say(chat, "ما عندي ملف منك لسا. ابعتلي ملف الإكسل أول.")
         state["jobs"].append({"type": "now", "chat": chat})
         return say(chat, "عم حدّث الشحنات.")
     say(chat, HELP)
@@ -90,9 +96,6 @@ def poll():
             state["offset"] = u["update_id"] + 1
             if "message" in u:
                 handle(state, u["message"])
-        now = datetime.now()
-        if state["chats"] and now.hour >= DAILY_HOUR and state["daily"] != f"{now:%Y-%m-%d}":
-            state["jobs"].append({"type": "daily"})
         save(state)
     print("jobs:", [j["type"] for j in state["jobs"]])
     if os.environ.get("GITHUB_OUTPUT"):
@@ -112,13 +115,13 @@ def fmt(d):
     return f"{d:%d/%m/%Y}" if hasattr(d, "strftime") else str(d or "غير معروف")
 
 
-def refresh():
+def refresh(path):
     """Run the workbook; return the finished file and a short text summary."""
     import track
-    done = BOOK.with_name(BOOK.stem + " - مكمل.xlsx")
+    done = path.with_name(path.stem + " - مكمل.xlsx")
     before = rows(done)
     with contextlib.redirect_stdout(io.StringIO()):
-        out = track.run_file(BOOK)
+        out = track.run_file(path)
     lines = []
     for key, r in rows(out).items():
         old = before.get(key)
@@ -128,60 +131,64 @@ def refresh():
         if "تنبيه" in str(r[8]):
             line += "\n⚠️ في تنبيه، شوف عمود الملاحظات"
         if "آخر تاريخ معروف" in str(r[8]):
-            line += "\nℹ️ ما تحدّث اليوم، هاد آخر تاريخ معروف"
+            line += "\nℹ️ ما تحدّث هالمرة، هاد آخر تاريخ معروف"
+        elif not r[6]:
+            line += f"\nالسبب: {r[8]}"
         lines.append(line)
+    if any("لسا" in str(r[8]) and not r[6] for r in rows(out).values()):
+        lines.append("⏳ في شحنات لسا عم تنفحص. ابعت /now بعد نص ساعة تقريباً.")
     return out, "\n\n".join(lines) + "\n\nتواريخ الوصول تقديرات من شركات الشحن وممكن تتغير."
 
 
 def check():
     """Per-carrier result only; the reason is printed when there is no date."""
-    out, _ = refresh()
+    out, _ = refresh(BOOK)
     for r in rows(out).values():
         fresh = r[6] and "آخر تاريخ معروف" not in str(r[8])
         print(r[1], "OK" if fresh else "FAILED: " + re.sub(r"[A-Z]{4}\d+|\d{2}/\d{2}/\d{4}", "*", str(r[8])))
 
 
-def accept_inbox():
+def accept(inbox, target):
+    """Make the uploaded file the chat's current workbook if column D holds container numbers."""
     from openpyxl import load_workbook
     try:
-        ws = load_workbook(INBOX).worksheets[0]
-        good = [1 for r in range(2, ws.max_row + 1) if re.fullmatch(r"[A-Z]{4}\d{7}", str(ws.cell(r, 4).value or "").strip().upper())]
+        ws = load_workbook(inbox).worksheets[0]
+        good = any(re.fullmatch(r"[A-Z]{4}\d{7}", re.sub(r"\s", "", str(ws.cell(r, 4).value or "")).upper())
+                   for r in range(2, ws.max_row + 1))
     except Exception:
-        good = []
+        good = False
     if good:
-        INBOX.replace(BOOK)
+        inbox.replace(target)
     else:
-        INBOX.unlink(missing_ok=True)
-    return bool(good)
+        inbox.unlink(missing_ok=True)
+    return good
 
 
 def work():
     import track
     state = load()
-    jobs, targets = state["jobs"], []
-    for job in jobs:
+    while state["jobs"]:
+        job = state["jobs"][0]
+        chat = job["chat"]
         if job["type"] == "one":
-            r = track.track(job["line"], job["container"])
-            say(job["chat"], f"{job['container']}\nالمغادرة: {fmt(r['dep'])}\nالوصول: {fmt(r['arr'])}\n"
-                             f"الحالة: {r['status']}\n{r['note']}\nالمصدر: {r['source'] or '-'}")
-        elif job["type"] == "file" and not accept_inbox():
-            say(job["chat"], "ما لقيت أرقام حاويات بالعمود D. خلّي ترتيب الأعمدة متل الملف الأصلي.")
-        elif job["type"] == "daily":
-            targets += state["chats"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                r = track.track(job["line"], job["container"])
+            say(chat, f"{job['container']}\nالمغادرة: {fmt(r['dep'])}\nالوصول: {fmt(r['arr'])}\n"
+                      f"الحالة: {r['status']}\n{r['note']}\nالمصدر: {r['source'] or '-'}")
+        elif job["type"] == "file" and not accept(DATA / f"inbox_{job['id']}.xlsx", book(chat)):
+            say(chat, "ما لقيت أرقام حاويات بالعمود D. خلّي ترتيب الأعمدة: رقم الرحلة، خط الملاحة، البوليصة، رقم الحاوية، الوجهة.")
         else:
-            targets.append(job["chat"])
-    if targets:
-        out, summary = refresh()
-        for chat in dict.fromkeys(targets):
+            if job["type"] == "file":
+                state.setdefault("names", {})[str(chat)] = job["name"]
+            out, summary = refresh(book(chat))
             say(chat, summary)
+            name = state.get("names", {}).get(str(chat), "shipments")
             try:
-                api("sendDocument", {"chat_id": chat}, (f"shipments {datetime.now():%Y-%m-%d}.xlsx", out.read_bytes()))
+                api("sendDocument", {"chat_id": chat}, (f"{name} - مكمل.xlsx".replace('"', ""), out.read_bytes()))
             except RuntimeError as e:
                 print(e)
-    if any(j["type"] == "daily" for j in jobs):
-        state["daily"] = f"{datetime.now():%Y-%m-%d}"
-    state["jobs"] = []
-    save(state)
+        state["jobs"].pop(0)
+        save(state)  # after each job, so a later failure never repeats an answer
 
 
 if __name__ == "__main__":
