@@ -52,7 +52,11 @@ def api(method, fields=None, file=None):
 
 def say(chat, text):
     try:
-        api("sendMessage", {"chat_id": chat, "text": text[:4000]})
+        while text:
+            cut = len(text) if len(text) <= 4000 else text.rfind("\n", 0, 4000)
+            cut = cut if cut > 0 else 4000
+            api("sendMessage", {"chat_id": chat, "text": text[:cut]})
+            text = text[cut:].strip()
     except RuntimeError as e:  # e.g. the person blocked the bot; others must still get theirs
         print(e)
 
@@ -106,9 +110,9 @@ def poll():
 def rows(path):
     from openpyxl import load_workbook
     if not path.exists():
-        return {}
+        return []
     ws = load_workbook(path).worksheets[0]
-    return {str(r[3]).strip(): r for r in ws.iter_rows(min_row=2, max_col=9, values_only=True) if r[3]}
+    return [r for r in ws.iter_rows(min_row=2, max_col=9, values_only=True) if r[3]]
 
 
 def fmt(d):
@@ -119,12 +123,13 @@ def refresh(path):
     """Run the workbook; return the finished file and a short text summary."""
     import track
     done = path.with_name(path.stem + " - مكمل.xlsx")
-    before = rows(done)
+    before = {str(r[3]).strip(): r for r in rows(done)}
     with contextlib.redirect_stdout(io.StringIO()):
         out = track.run_file(path)
-    lines = []
-    for key, r in rows(out).items():
-        old = before.get(key)
+    table = rows(out)
+    lines = [f"جاهز: {sum(1 for r in table if r[6])} من {len(table)} شحنة إلها تاريخ وصول."]
+    for r in table:
+        old = before.get(str(r[3]).strip())
         line = f"{'✅' if r[6] else '❌'} {r[0]} ({r[1]}) – {str(r[4] or '').strip()}\nالوصول: {fmt(r[6])}"
         if old and old[6] and r[6] and old[6] != r[6]:
             line += f"\n⚠️ تغيّر، كان {fmt(old[6])}"
@@ -132,10 +137,12 @@ def refresh(path):
             line += "\n⚠️ في تنبيه، شوف عمود الملاحظات"
         if "آخر تاريخ معروف" in str(r[8]):
             line += "\nℹ️ ما تحدّث هالمرة، هاد آخر تاريخ معروف"
+        elif len(table) > 15 and r[6] and "\n⚠️" not in line:
+            continue  # long file: list only what needs attention
         elif not r[6]:
             line += f"\nالسبب: {r[8]}"
         lines.append(line)
-    if any("لسا" in str(r[8]) and not r[6] for r in rows(out).values()):
+    if any("لسا" in str(r[8]) and not r[6] for r in table):
         lines.append("⏳ في شحنات لسا عم تنفحص. ابعت /now بعد نص ساعة تقريباً.")
     return out, "\n\n".join(lines) + "\n\nتواريخ الوصول تقديرات من شركات الشحن وممكن تتغير."
 
@@ -143,7 +150,7 @@ def refresh(path):
 def check():
     """Per-carrier result only; the reason is printed when there is no date."""
     out, _ = refresh(BOOK)
-    for r in rows(out).values():
+    for r in rows(out):
         fresh = r[6] and "آخر تاريخ معروف" not in str(r[8])
         print(r[1], "OK" if fresh else "FAILED: " + re.sub(r"[A-Z]{4}\d+|\d{2}/\d{2}/\d{4}", "*", str(r[8])))
 

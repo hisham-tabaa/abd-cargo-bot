@@ -367,8 +367,11 @@ def run_file(path):
     rows = [r for r in range(2, ws.max_row + 1) if clean(ws.cell(r, 4).value)]
     print(f"{len(rows)} شحنات، انتظر شوي...")
     with ThreadPoolExecutor(3) as pool:
-        results = list(pool.map(lambda r: track(clean(ws.cell(r, 2).value), clean(ws.cell(r, 4).value),
-                                                clean(ws.cell(r, 3).value), str(ws.cell(r, 5).value or "")), rows))
+        keys = [(clean(ws.cell(r, 2).value), clean(ws.cell(r, 4).value), clean(ws.cell(r, 3).value),
+                 str(ws.cell(r, 5).value or "")) for r in rows]
+        once = list(dict.fromkeys(keys))  # several shipments can share a container: look it up once
+        found = dict(zip(once, pool.map(lambda k: track(*k), once)))
+        results = [found[k] for k in keys]
     for col, title, width in ((9, "التحقق والملاحظات", 70), (10, "المصدر", 30), (11, "وقت الفحص", 22)):
         ws.cell(1, col, title)._style = copy(ws.cell(1, 8)._style)
         ws.column_dimensions[ws.cell(1, col).column_letter].width = width
