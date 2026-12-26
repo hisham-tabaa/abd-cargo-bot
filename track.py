@@ -258,11 +258,12 @@ def gocomet(container):
 def traqo(container, line):
     """CMA and ESL through Traqo's official API (free plan: 4 new shipments a month, re-checks free)."""
     url = f"https://traqocontainer.com/api/v1/container/{container}?sealine={TRAQO[line]}"
-    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["TRAQO_KEY"], "User-Agent": "shipment-tracker"})
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + re.sub(r"^(Bearer|TRAQO_KEY)[\s=:]+|[\s\"']", "", os.environ["TRAQO_KEY"].strip(), flags=re.I), "User-Agent": "shipment-tracker"})
     try:
         with urllib.request.urlopen(req, timeout=75) as f:
             d = json.load(f).get("data") or {}
     except urllib.error.HTTPError as e:
+        print("Traqo", e.code, e.read()[:300].decode("utf-8", "replace"), file=sys.stderr)
         raise NotFound({401: "مفتاح Traqo غلط", 402: "خلص الحد المجاني الشهري بـ Traqo", 403: "لازم تفعيل Developer mode بـ Traqo",
                         404: "Traqo ما لقى الحاوية"}.get(e.code, f"Traqo رجّع خطأ {e.code}")) from None
     value = d.get("ata") or d.get("eta")
