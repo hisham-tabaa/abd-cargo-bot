@@ -21,11 +21,12 @@ HERE = Path(__file__).resolve().parent
 MANUAL = {
     "CMA": "https://www.cma-cgm.com/ebusiness/tracking",
     "ESL": "https://www.emiratesline.com/track/",
+    "OOCL": "https://www.oocl.com/",
 }
-TRAQO = {"CMA": "CMDU", "ESL": "ESPU"}
-ALIAS = {"CMACGM": "CMA", "CMDU": "CMA", "EVERGREEN": "EMC", "EGLV": "EMC", "WANHAI": "WHL", "WHLC": "WHL",
+TRAQO = {"CMA": "CMDU", "ESL": "ESPU", "OOCL": "OOLU"}
+ALIAS = {"OOLU": "OOCL", "CMACGM": "CMA", "CMDU": "CMA", "EVERGREEN": "EMC", "EGLV": "EMC", "WANHAI": "WHL", "WHLC": "WHL",
          "EMIRATES": "ESL", "ESPU": "ESL", "COSU": "COSCO", "COSCOSHIPPING": "COSCO", "PCIU": "PIL", "ONEY": "ONE"}
-PREFIX = {"ECMU": "CMA", "CMAU": "CMA", "ESDU": "ESL", "ESPU": "ESL", "WHSU": "WHL", "WHLU": "WHL",
+PREFIX = {"ECMU": "CMA", "CMAU": "CMA", "ESDU": "ESL", "ESPU": "ESL", "OOLU": "OOCL", "OOCU": "OOCL", "WHSU": "WHL", "WHLU": "WHL",
           "EMCU": "EMC", "EISU": "EMC", "EGHU": "EMC", "ONEU": "ONE", "PCIU": "PIL", "CSNU": "COSCO", "COSU": "COSCO"}
 PORTS = {"بيروت": ("BEIRUT",), "عقبة": ("AQABA", "JOAQJ"), "العقبة": ("AQABA", "JOAQJ"),
          "لاذقية": ("LATTAKIA", "LATAKIA", "SYLTK"), "اللاذقية": ("LATTAKIA", "LATAKIA", "SYLTK")}
