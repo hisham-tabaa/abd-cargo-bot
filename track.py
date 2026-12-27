@@ -24,6 +24,7 @@ MANUAL = {
     "OOCL": "https://www.oocl.com/",
 }
 TRAQO = {"CMA": "CMDU", "ESL": "ESPU", "OOCL": "OOLU"}
+SAFECUBE = {**TRAQO, "WHL": "WHLC"}
 ALIAS = {"OOLU": "OOCL", "CMACGM": "CMA", "CMDU": "CMA", "EVERGREEN": "EMC", "EGLV": "EMC", "WANHAI": "WHL", "WHLC": "WHL",
          "EMIRATES": "ESL", "ESPU": "ESL", "COSU": "COSCO", "COSCOSHIPPING": "COSCO", "PCIU": "PIL", "ONEY": "ONE"}
 PREFIX = {"ECMU": "CMA", "CMAU": "CMA", "ESDU": "ESL", "ESPU": "ESL", "OOLU": "OOCL", "OOCU": "OOCL", "WHSU": "WHL", "WHLU": "WHL",
@@ -289,6 +290,43 @@ def traqo(container, line):
             "source": "traqocontainer.com", "ok": False}
 
 
+def safecube(container, line):
+    """SafeCube's official API, used when the other service has no answer."""
+    if "safecube" in LIMIT:
+        raise NotFound("SafeCube رفض المفتاح أو خلص رصيده")
+    url = ("https://api.sinay.ai/container-tracking/api/v2/shipment?shipmentType=CT&route=false&ais=false"
+           f"&shipmentNumber={container}&sealine={SAFECUBE[line]}")
+    req = urllib.request.Request(url, headers={"API_KEY": os.environ["SAFECUBE_KEY"].strip(), "User-Agent": "shipment-tracker"})
+    try:
+        with urllib.request.urlopen(req, timeout=90) as f:
+            d = json.load(f)
+    except urllib.error.HTTPError as e:
+        print("SafeCube", e.code, re.sub(r"[A-Z]{4}\d{7}", "*", e.read()[:300].decode("utf-8", "replace")), file=sys.stderr)
+        if e.code in (401, 402, 403):
+            LIMIT.add("safecube")
+            raise NotFound("SafeCube رفض المفتاح أو خلص رصيده") from None
+        raise NotFound("SafeCube ما لقى الحاوية" if e.code == 404 else f"SafeCube رجّع خطأ {e.code}") from None
+    pod = (d.get("route") or {}).get("pod") or {}
+    if not pod.get("date"):
+        raise NotFound("SafeCube لسا ما عنده تاريخ وصول")
+    box = next((c for c in d.get("containers") or [] if c.get("number") == container), {})
+    events = sorted((e for e in box.get("events") or [] if e.get("date")), key=lambda e: e["date"])
+    left = next((e for e in events if e.get("status") == "VDL"), None)  # vessel departure from first port
+    came = next((e for e in events if e.get("status") == "VAD"), None)  # vessel arrival at the final port
+    arr, actual = (came["date"], came.get("isActual")) if came else (pod["date"], pod.get("actual"))
+    done = [e for e in events if e.get("isActual")]
+    ship = ((came or left or {}).get("vessel") or {}).get("name")
+    note = "مصدر طرف ثالث (SafeCube) وبرقم الحاوية فقط"
+    if left:
+        note += f" | المغادرة: {ACTUAL if left.get('isActual') else EST}"
+    note += f" | الوصول: {ACTUAL if actual else EST}" + (f" | السفينة: {ship}" if ship else "")
+    where = lambda x: ((x or {}).get("location") or {}).get("name") or "-"
+    return {"dep": day(left["date"][:10], "%Y-%m-%d") if left else None, "arr": day(arr[:10], "%Y-%m-%d"),
+            "status": f"{done[-1].get('description')} – {where(done[-1])}" if done
+            else f"{(d.get('metadata') or {}).get('shippingStatus')} → {where(pod)}",
+            "note": note, "source": "safecube.ai", "ok": False}
+
+
 def lookup(fn, number, is_bl):
     error = None
     for _ in range(2):
@@ -314,12 +352,18 @@ def track(line, container, bl="", dest=""):
     bl = re.sub(r"[^A-Z0-9]", "", bl)
     if not re.fullmatch(r"[A-Z]{4}\d{7}", container):
         return {"dep": None, "arr": None, "status": "لم يتم الجلب", "note": "رقم الحاوية مو صحيح (4 أحرف و7 أرقام)", "source": "", "ok": False}
-    if line == "WHL" or (line in TRAQO and os.environ.get("TRAQO_KEY")):
+    services = [gocomet] if line == "WHL" else [traqo] if line in TRAQO and os.environ.get("TRAQO_KEY") else []
+    if line in SAFECUBE and os.environ.get("SAFECUBE_KEY"):
+        services.append(safecube)
+    why = []
+    for service in services:
         try:
-            return gocomet(container) if line == "WHL" else traqo(container, line)
+            return service(container) if service is gocomet else service(container, line)
         except Exception as e:
-            why = str(e) if isinstance(e, NotFound) else f"خطأ تقني: {type(e).__name__}"
-            return {"dep": None, "arr": None, "status": "لم يتم الجلب", "note": why, "source": "gocomet.com" if line == "WHL" else MANUAL[line], "ok": False}
+            why.append(str(e) if isinstance(e, NotFound) else f"خطأ تقني: {type(e).__name__}")
+    if why:
+        return {"dep": None, "arr": None, "status": "لم يتم الجلب", "note": " | ".join(why),
+                "source": MANUAL.get(line, "gocomet.com"), "ok": False}
     if line not in SITES:
         why = (f"موقع {line} بيرفض الدخول الآلي. لازم تفتح الرابط يدوياً" if line in MANUAL
                else "خط الملاحة غير معروف أو غير مدعوم. اكتب اسم الخط")

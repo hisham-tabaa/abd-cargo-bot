@@ -35,11 +35,13 @@ jobs:
         run: .venv/bin/python bot.py check
         env:
           TRAQO_KEY: ${{ secrets.TRAQO_KEY }}
+          SAFECUBE_KEY: ${{ secrets.SAFECUBE_KEY }}
       - if: steps.poll.outputs.work == 'true'
         run: .venv/bin/python bot.py work
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TRAQO_KEY: ${{ secrets.TRAQO_KEY }}
+          SAFECUBE_KEY: ${{ secrets.SAFECUBE_KEY }}
       - if: always()
         run: |
           bash state.sh close
